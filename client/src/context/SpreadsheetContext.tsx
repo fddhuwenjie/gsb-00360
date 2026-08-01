@@ -17,7 +17,6 @@ import {
   ROW_COUNT,
   COL_COUNT,
 } from '../types';
-import { FormulaEngine } from '../utils/formulaEngine';
 import {
   positionToCellRef,
   cellRefToPosition,
@@ -25,6 +24,11 @@ import {
   adjustFormulaRef,
   validateCellValue,
 } from '../utils/cellUtils';
+import { CalcBridge } from '../utils/calcBridge';
+import { CollabClient, buildWebSocketUrl, type ConnectionStatus } from '../collab/collabClient';
+import type { CellChange } from '@shared/index';
+
+const calcBridge = new CalcBridge();
 
 interface SpreadsheetState {
   spreadsheetId: string | null;
@@ -42,6 +46,8 @@ interface SpreadsheetState {
   errors: Record<string, string>;
   loading: boolean;
   lastSaved: Date | null;
+  connectionStatus: ConnectionStatus;
+  collabEnabled: boolean;
 }
 
 type SpreadsheetAction =
@@ -49,8 +55,11 @@ type SpreadsheetAction =
   | { type: 'SET_ACTIVE_SHEET'; payload: string }
   | { type: 'SET_SELECTION'; payload: Selection | null }
   | { type: 'SET_EDITING_CELL'; payload: string | null }
-  | { type: 'UPDATE_CELL'; payload: { sheetId: string; cellRef: string; value: string; formula: string | null } }
-  | { type: 'BATCH_UPDATE_CELLS'; payload: { sheetId: string; updates: Record<string, { value: string; formula: string | null }> } }
+  | { type: 'UPDATE_CELL'; payload: { sheetId: string; cellRef: string; value: string; formula: string | null; fromCollab?: boolean } }
+  | { type: 'BATCH_UPDATE_CELLS'; payload: { sheetId: string; updates: Record<string, { value: string; formula: string | null }>; fromCollab?: boolean } }
+  | { type: 'SERVER_APPLY'; payload: { values: Record<string, string>; errors: Record<string, string>; sheets?: Sheet[] } }
+  | { type: 'SET_CONNECTION_STATUS'; payload: ConnectionStatus }
+  | { type: 'SET_COLLAB_ENABLED'; payload: boolean }
   | { type: 'SET_FORMAT'; payload: { sheetId: string; cellRefs: string[]; format: Partial<Format> } }
   | { type: 'MERGE_CELLS'; payload: { sheetId: string; range: { startRow: number; startCol: number; endRow: number; endCol: number } } }
   | { type: 'UNMERGE_CELLS'; payload: { sheetId: string; cellRef: string } }
@@ -89,28 +98,15 @@ type SpreadsheetAction =
 
 const MAX_HISTORY = 50;
 
-function recalculateAll(sheets: Sheet[], activeSheetId: string): { values: Record<string, string>; errors: Record<string, string> } {
-  const values: Record<string, string> = {};
-  const errors: Record<string, string> = {};
-  const engine = new FormulaEngine({ sheets, currentSheetId: activeSheetId });
+function incrementalCalc(sheets: Sheet[], changes: CellChange[]): { values: Record<string, string>; errors: Record<string, string> } {
+  calcBridge.setSheets(sheets);
+  const result = calcBridge.applyChanges(changes);
+  return { values: result.values, errors: result.errors };
+}
 
-  for (const sheet of sheets) {
-    for (const [cellRef, cell] of Object.entries(sheet.cells)) {
-      if (cell.formula) {
-        const result = engine.evaluate(cell.formula, `${sheet.id}!${cellRef}`);
-        const fullRef = `${sheet.id}!${cellRef}`;
-        values[fullRef] = result.value;
-        if (result.error) {
-          errors[fullRef] = result.error;
-        }
-      } else {
-        const fullRef = `${sheet.id}!${cellRef}`;
-        values[fullRef] = cell.value;
-      }
-    }
-  }
-
-  return { values, errors };
+function rebuildCalc(sheets: Sheet[]): { values: Record<string, string>; errors: Record<string, string> } {
+  const result = calcBridge.reset(sheets);
+  return { values: result.values, errors: result.errors };
 }
 
 function initialState(): SpreadsheetState {
@@ -147,6 +143,8 @@ function initialState(): SpreadsheetState {
     errors: {},
     loading: true,
     lastSaved: null,
+    connectionStatus: 'disconnected',
+    collabEnabled: true,
   };
 }
 
@@ -179,7 +177,7 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
   switch (action.type) {
     case 'SET_SPREADSHEET': {
       const { id, name, data } = action.payload;
-      const recalc = recalculateAll(data.sheets, data.sheets[0]?.id || '');
+      const recalc = rebuildCalc(data.sheets);
       const historyEntry: HistoryState = {
         sheets: cloneSheets(data.sheets),
         activeSheetId: data.sheets[0]?.id || '',
@@ -203,8 +201,7 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
     }
 
     case 'SET_ACTIVE_SHEET': {
-      const recalc = recalculateAll(state.sheets, action.payload);
-      return { ...state, activeSheetId: action.payload, calculatedValues: recalc.values, errors: recalc.errors };
+      return { ...state, activeSheetId: action.payload };
     }
 
     case 'SET_SELECTION': {
@@ -217,7 +214,7 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
 
     case 'UPDATE_CELL': {
       if (state.isReadOnly) return state;
-      const { sheetId, cellRef, value, formula } = action.payload;
+      const { sheetId, cellRef, value, formula, fromCollab } = action.payload;
       let newState = {
         ...state,
         sheets: state.sheets.map((sheet) =>
@@ -232,14 +229,18 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
             : sheet
         ),
       };
-      const recalc = recalculateAll(newState.sheets, newState.activeSheetId);
-      newState = { ...newState, calculatedValues: recalc.values, errors: recalc.errors };
-      return saveToHistory(newState);
+      if (!fromCollab) {
+        const changes: CellChange[] = [{ sheetId, address: cellRef, value, formula }];
+        const recalc = incrementalCalc(newState.sheets, changes);
+        newState = { ...newState, calculatedValues: recalc.values, errors: recalc.errors };
+        return saveToHistory(newState);
+      }
+      return newState;
     }
 
     case 'BATCH_UPDATE_CELLS': {
       if (state.isReadOnly) return state;
-      const { sheetId, updates } = action.payload;
+      const { sheetId, updates, fromCollab } = action.payload;
       let newState = {
         ...state,
         sheets: state.sheets.map((sheet) =>
@@ -254,9 +255,36 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
             : sheet
         ),
       };
-      const recalc = recalculateAll(newState.sheets, newState.activeSheetId);
-      newState = { ...newState, calculatedValues: recalc.values, errors: recalc.errors };
-      return saveToHistory(newState);
+      if (!fromCollab) {
+        const changes: CellChange[] = Object.entries(updates).map(([address, c]) => ({
+          sheetId,
+          address,
+          value: c.value,
+          formula: c.formula,
+        }));
+        const recalc = incrementalCalc(newState.sheets, changes);
+        newState = { ...newState, calculatedValues: recalc.values, errors: recalc.errors };
+        return saveToHistory(newState);
+      }
+      return newState;
+    }
+
+    case 'SERVER_APPLY': {
+      const { values, errors, sheets } = action.payload;
+      return {
+        ...state,
+        calculatedValues: values,
+        errors,
+        sheets: sheets ?? state.sheets,
+      };
+    }
+
+    case 'SET_CONNECTION_STATUS': {
+      return { ...state, connectionStatus: action.payload };
+    }
+
+    case 'SET_COLLAB_ENABLED': {
+      return { ...state, collabEnabled: action.payload };
     }
 
     case 'SET_FORMAT': {
@@ -428,7 +456,7 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
           };
         }),
       };
-      const recalc = recalculateAll(newState.sheets, newState.activeSheetId);
+      const recalc = rebuildCalc(newState.sheets);
       newState = { ...newState, calculatedValues: recalc.values, errors: recalc.errors };
       return saveToHistory(newState);
     }
@@ -488,7 +516,7 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
           };
         }),
       };
-      const recalc = recalculateAll(newState.sheets, newState.activeSheetId);
+      const recalc = rebuildCalc(newState.sheets);
       newState = { ...newState, calculatedValues: recalc.values, errors: recalc.errors };
       return saveToHistory(newState);
     }
@@ -543,7 +571,7 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
           };
         }),
       };
-      const recalc = recalculateAll(newState.sheets, newState.activeSheetId);
+      const recalc = rebuildCalc(newState.sheets);
       newState = { ...newState, calculatedValues: recalc.values, errors: recalc.errors };
       return saveToHistory(newState);
     }
@@ -603,7 +631,7 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
           };
         }),
       };
-      const recalc = recalculateAll(newState.sheets, newState.activeSheetId);
+      const recalc = rebuildCalc(newState.sheets);
       newState = { ...newState, calculatedValues: recalc.values, errors: recalc.errors };
       return saveToHistory(newState);
     }
@@ -659,7 +687,13 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
             : sheet
         ),
       };
-      const recalc = recalculateAll(newState.sheets, newState.activeSheetId);
+      const pasteChanges: CellChange[] = Object.entries(updates).map(([address, c]) => ({
+        sheetId,
+        address,
+        value: c.value,
+        formula: c.formula,
+      }));
+      const recalc = incrementalCalc(newState.sheets, pasteChanges);
       newState = { ...newState, calculatedValues: recalc.values, errors: recalc.errors };
       return saveToHistory(newState);
     }
@@ -668,7 +702,7 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
       if (state.isReadOnly || state.historyIndex <= 0) return state;
       const prevIndex = state.historyIndex - 1;
       const prevState = state.history[prevIndex];
-      const recalc = recalculateAll(prevState.sheets, prevState.activeSheetId);
+      const recalc = rebuildCalc(prevState.sheets);
       return {
         ...state,
         sheets: cloneSheets(prevState.sheets),
@@ -683,7 +717,7 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
       if (state.isReadOnly || state.historyIndex >= state.history.length - 1) return state;
       const nextIndex = state.historyIndex + 1;
       const nextState = state.history[nextIndex];
-      const recalc = recalculateAll(nextState.sheets, nextState.activeSheetId);
+      const recalc = rebuildCalc(nextState.sheets);
       return {
         ...state,
         sheets: cloneSheets(nextState.sheets),
@@ -717,7 +751,7 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
         sheets: [...state.sheets, newSheet],
         activeSheetId: newSheet.id,
       };
-      const recalc = recalculateAll(newState.sheets, newState.activeSheetId);
+      const recalc = rebuildCalc(newState.sheets);
       newState = { ...newState, calculatedValues: recalc.values, errors: recalc.errors };
       return saveToHistory(newState);
     }
@@ -848,7 +882,7 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
       const remaining = state.sheets.filter((s) => s.id !== action.payload);
       const newActive = remaining[0].id;
       let newState = { ...state, sheets: remaining, activeSheetId: newActive };
-      const recalc = recalculateAll(newState.sheets, newState.activeSheetId);
+      const recalc = rebuildCalc(newState.sheets);
       newState = { ...newState, calculatedValues: recalc.values, errors: recalc.errors };
       return saveToHistory(newState);
     }
@@ -907,7 +941,7 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
     }
 
     case 'RECALCULATE': {
-      const recalc = recalculateAll(state.sheets, state.activeSheetId);
+      const recalc = rebuildCalc(state.sheets);
       return { ...state, calculatedValues: recalc.values, errors: recalc.errors };
     }
 
@@ -938,6 +972,9 @@ interface SpreadsheetContextType extends SpreadsheetState {
   getCellDisplayValue: (sheetId: string, cellRef: string) => string;
   getSelectedCellRefs: () => string[];
   getDataValidationError: (sheetId: string, cellRef: string) => string | null;
+  commitCellEdit: (sheetId: string, cellRef: string, value: string, formula: string | null) => void;
+  commitBatchCells: (sheetId: string, updates: Record<string, { value: string; formula: string | null }>) => void;
+  collabClient: CollabClient | null;
 }
 
 const SpreadsheetContext = createContext<SpreadsheetContextType | null>(null);
@@ -946,6 +983,83 @@ export const SpreadsheetProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const [state, dispatch] = useReducer(reducer, undefined, initialState);
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isSavingRef = useRef(false);
+  const collabClientRef = useRef<CollabClient | null>(null);
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
+  const syncFromEngine = useCallback(() => {
+    const snap = calcBridge.snapshot();
+    dispatch({
+      type: 'SERVER_APPLY',
+      payload: { values: snap.values, errors: snap.errors },
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!state.spreadsheetId || state.isReadOnly || !state.collabEnabled) {
+      if (collabClientRef.current) {
+        collabClientRef.current.destroy();
+        collabClientRef.current = null;
+        dispatch({ type: 'SET_CONNECTION_STATUS', payload: 'disconnected' });
+      }
+      return;
+    }
+    const sheets = state.sheets.map((s) => ({ id: s.id, name: s.name }));
+    calcBridge.setSheets(state.sheets);
+    const client = new CollabClient(
+      {
+        spreadsheetId: state.spreadsheetId,
+        getUrl: () => buildWebSocketUrl(state.spreadsheetId!),
+        onUpdate: syncFromEngine,
+        onStatus: (status) => dispatch({ type: 'SET_CONNECTION_STATUS', payload: status }),
+      },
+      sheets,
+      calcBridge.getEngine()
+    );
+    collabClientRef.current = client;
+    client.connect();
+    return () => {
+      client.destroy();
+      collabClientRef.current = null;
+    };
+  }, [state.spreadsheetId, state.isReadOnly, state.collabEnabled, syncFromEngine]);
+
+  const commitCellEdit = useCallback(
+    (sheetId: string, cellRef: string, value: string, formula: string | null) => {
+      const connected =
+        !!collabClientRef.current && stateRef.current.connectionStatus === 'connected';
+      dispatch({
+        type: 'UPDATE_CELL',
+        payload: { sheetId, cellRef, value, formula, fromCollab: connected },
+      });
+      if (connected) {
+        const changes: CellChange[] = [{ sheetId, address: cellRef, value, formula }];
+        collabClientRef.current!.localEdit(changes);
+      }
+    },
+    []
+  );
+
+  const commitBatchCells = useCallback(
+    (sheetId: string, updates: Record<string, { value: string; formula: string | null }>) => {
+      const connected =
+        !!collabClientRef.current && stateRef.current.connectionStatus === 'connected';
+      dispatch({
+        type: 'BATCH_UPDATE_CELLS',
+        payload: { sheetId, updates, fromCollab: connected },
+      });
+      if (connected) {
+        const changes: CellChange[] = Object.entries(updates).map(([address, c]) => ({
+          sheetId,
+          address,
+          value: c.value,
+          formula: c.formula,
+        }));
+        collabClientRef.current!.localEdit(changes);
+      }
+    },
+    []
+  );
 
   const autoSave = useCallback(() => {
     if (!state.spreadsheetId || state.isReadOnly || isSavingRef.current) return;
@@ -1129,6 +1243,9 @@ export const SpreadsheetProvider: React.FC<{ children: React.ReactNode }> = ({ c
     getCellDisplayValue,
     getSelectedCellRefs,
     getDataValidationError,
+    commitCellEdit,
+    commitBatchCells,
+    collabClient: collabClientRef.current,
   };
 
   return <SpreadsheetContext.Provider value={value}>{children}</SpreadsheetContext.Provider>;
