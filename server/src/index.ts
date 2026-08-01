@@ -4,6 +4,7 @@ import Database from 'better-sqlite3';
 import { v4 as uuidv4 } from 'uuid';
 import path from 'path';
 import fs from 'fs';
+import { CollabRoom, OpBatch, AuditPayload, EventLogDump } from './collabRoom';
 
 const app = express();
 const PORT = 8360;
@@ -382,6 +383,432 @@ app.get('/api/share/:token', (req, res) => {
 
 initDatabase();
 seedSampleData();
+
+// ---------------------------------------------------------------------------
+// 协作版本协议：每个工作簿一个 CollabRoom，服务端分配单调递增 calculationVersion
+// ---------------------------------------------------------------------------
+
+const rooms = new Map<string, CollabRoom>();
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS room_events (
+    spreadsheet_id TEXT PRIMARY KEY,
+    events TEXT NOT NULL,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+`);
+
+function persistRoom(spreadsheetId: string, room: CollabRoom): void {
+  db.prepare(`
+    INSERT INTO room_events (spreadsheet_id, events, updated_at)
+    VALUES (?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(spreadsheet_id) DO UPDATE SET events = excluded.events, updated_at = CURRENT_TIMESTAMP
+  `).run(spreadsheetId, JSON.stringify(room.exportEventLog()));
+}
+
+function getRoom(spreadsheetId: string): CollabRoom | null {
+  const cached = rooms.get(spreadsheetId);
+  if (cached) return cached;
+
+  // 服务重启后：优先从持久化事件日志重放恢复（含分支与审计）
+  const eventRow = db
+    .prepare('SELECT events FROM room_events WHERE spreadsheet_id = ?')
+    .get(spreadsheetId) as { events: string } | undefined;
+  if (eventRow) {
+    const room = CollabRoom.restoreEventLog(JSON.parse(eventRow.events) as EventLogDump);
+    rooms.set(spreadsheetId, room);
+    return room;
+  }
+
+  const row = db.prepare('SELECT data FROM spreadsheets WHERE id = ?').get(spreadsheetId) as
+    | { data: string }
+    | undefined;
+  if (!row) return null;
+
+  const data = JSON.parse(row.data) as SpreadsheetData;
+  const room = new CollabRoom();
+  room.loadSheets(
+    data.sheets.map((s) => ({
+      id: s.id,
+      name: s.name,
+      cells: Object.fromEntries(
+        Object.entries(s.cells).map(([addr, c]) => [addr, { value: c.value, formula: c.formula }])
+      ),
+    }))
+  );
+  rooms.set(spreadsheetId, room);
+  persistRoom(spreadsheetId, room);
+  return room;
+}
+
+app.get('/api/spreadsheets/:id/collab/snapshot', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  res.json(room.getSnapshot());
+});
+
+app.get('/api/spreadsheets/:id/collab/batches', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  const since = parseInt(String(req.query.since ?? '0'), 10) || 0;
+  res.json(room.getBatchesSince(since));
+});
+
+app.post('/api/spreadsheets/:id/collab/batches', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  const batch = req.body as OpBatch & { audit?: AuditPayload };
+  if (!batch || typeof batch.batchId !== 'string' || !Array.isArray(batch.ops)) {
+    res.status(400).json({ error: 'Invalid batch: batchId and ops are required' });
+    return;
+  }
+  const result = room.applyBatch(
+    {
+      batchId: batch.batchId,
+      clientId: String(batch.clientId ?? ''),
+      baseVersion: Number(batch.baseVersion ?? 0),
+      ops: batch.ops,
+    },
+    batch.audit
+  );
+  persistRoom(req.params.id, room);
+  res.json(result);
+});
+
+// ---------------------------------------------------------------------------
+// 计算审计：版本查询 / 分页 / 导出 / 重放基线（历史视图只读）
+// ---------------------------------------------------------------------------
+
+app.get('/api/spreadsheets/:id/audit/base', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  res.json(room.getBaseSnapshot());
+});
+
+app.get('/api/spreadsheets/:id/audit', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  if (req.query.from !== undefined || req.query.to !== undefined) {
+    const from = parseInt(String(req.query.from ?? '1'), 10) || 1;
+    const to = parseInt(String(req.query.to ?? String(room.currentVersion())), 10);
+    res.json(room.getAuditRange(from, to));
+    return;
+  }
+  const page = parseInt(String(req.query.page ?? '1'), 10) || 1;
+  const pageSize = parseInt(String(req.query.pageSize ?? '20'), 10) || 20;
+  res.json(room.getAuditPage(page, pageSize));
+});
+
+app.get('/api/spreadsheets/:id/audit/export', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  res.setHeader('Content-Disposition', `attachment; filename="audit-${req.params.id}.json"`);
+  res.json({ spreadsheetId: req.params.id, exportedAt: Date.now(), records: room.exportAudit() });
+});
+
+app.get('/api/spreadsheets/:id/audit/versions/:version', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  const version = parseInt(req.params.version, 10);
+  const record = room.getAuditVersion(version);
+  if (!record) {
+    res.status(404).json({ error: `No audit record for version ${version}` });
+    return;
+  }
+  res.json(record);
+});
+
+// ---------------------------------------------------------------------------
+// 场景分支：创建 / 分支批次 / 对比 / 合并（事件日志持久化，重启可重放恢复）
+// ---------------------------------------------------------------------------
+
+app.post('/api/spreadsheets/:id/branches', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  const { name, fromVersion } = req.body ?? {};
+  if (typeof name !== 'string' || !name.trim()) {
+    res.status(400).json({ error: 'Branch name is required' });
+    return;
+  }
+  try {
+    const result = room.createBranch(name.trim(), Number(fromVersion ?? room.currentVersion()));
+    persistRoom(req.params.id, room);
+    res.json(result);
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : 'Failed to create branch' });
+  }
+});
+
+app.get('/api/spreadsheets/:id/branches', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  res.json(room.listBranches());
+});
+
+app.get('/api/spreadsheets/:id/branches/:branchId', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    res.json(room.branchSnapshot(req.params.branchId));
+  } catch (e) {
+    res.status(404).json({ error: e instanceof Error ? e.message : 'Branch not found' });
+  }
+});
+
+app.post('/api/spreadsheets/:id/branches/:branchId/batches', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  const batch = req.body as OpBatch & { audit?: AuditPayload };
+  if (!batch || typeof batch.batchId !== 'string' || !Array.isArray(batch.ops)) {
+    res.status(400).json({ error: 'Invalid batch' });
+    return;
+  }
+  try {
+    const result = room.applyBranchBatch(
+      req.params.branchId,
+      {
+        batchId: batch.batchId,
+        clientId: String(batch.clientId ?? ''),
+        baseVersion: Number(batch.baseVersion ?? 0),
+        ops: batch.ops,
+      },
+      batch.audit
+    );
+    persistRoom(req.params.id, room);
+    res.json(result);
+  } catch (e) {
+    res.status(404).json({ error: e instanceof Error ? e.message : 'Branch not found' });
+  }
+});
+
+app.get('/api/spreadsheets/:id/branches/:branchId/diff', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    res.json(room.getBranchDiff(req.params.branchId));
+  } catch (e) {
+    res.status(404).json({ error: e instanceof Error ? e.message : 'Branch not found' });
+  }
+});
+
+app.post('/api/spreadsheets/:id/branches/:branchId/merge/preview', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    res.json(room.previewMerge(req.params.branchId, req.body?.resolutions ?? {}));
+  } catch (e) {
+    res.status(404).json({ error: e instanceof Error ? e.message : 'Branch not found' });
+  }
+});
+
+app.post('/api/spreadsheets/:id/branches/:branchId/merge', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  const { mergeBatchId, resolutions, audit, clientId } = req.body ?? {};
+  if (typeof mergeBatchId !== 'string' || !mergeBatchId) {
+    res.status(400).json({ error: 'mergeBatchId is required' });
+    return;
+  }
+  try {
+    const result = room.mergeBranch(req.params.branchId, {
+      mergeBatchId,
+      clientId: clientId ? String(clientId) : 'merge',
+      resolutions: resolutions ?? {},
+      audit,
+    });
+    if (result.status !== 'conflict') {
+      persistRoom(req.params.id, room);
+    }
+    res.status(result.status === 'conflict' ? 409 : 200).json(result);
+  } catch (e) {
+    res.status(404).json({ error: e instanceof Error ? e.message : 'Branch not found' });
+  }
+});
+
+app.get('/api/spreadsheets/:id/events', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  res.json(room.exportEventLog());
+});
+
+// ---------------------------------------------------------------------------
+// 关键公式审批：受保护区域 / 提案 / 批准 / 拒绝 / 撤回
+// ---------------------------------------------------------------------------
+
+app.post('/api/spreadsheets/:id/regions', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  const { sheetId, range, label } = req.body ?? {};
+  if (typeof sheetId !== 'string' || !sheetId) {
+    res.status(400).json({ error: 'sheetId is required' });
+    return;
+  }
+  const region = room.protectRegion({ sheetId, range, label });
+  persistRoom(req.params.id, room);
+  res.json(region);
+});
+
+app.get('/api/spreadsheets/:id/regions', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  res.json(room.listRegions());
+});
+
+app.post('/api/spreadsheets/:id/proposals', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  const { title, branchId, proposerId, expiresAtMainVersion, staleAfterMainVersion, impact } =
+    req.body ?? {};
+  if (typeof title !== 'string' || !title.trim() || typeof branchId !== 'string') {
+    res.status(400).json({ error: 'title and branchId are required' });
+    return;
+  }
+  try {
+    const proposal = room.createProposal({
+      title: title.trim(),
+      branchId,
+      proposerId: String(proposerId ?? ''),
+      expiresAtMainVersion,
+      staleAfterMainVersion,
+      impact,
+    });
+    persistRoom(req.params.id, room);
+    res.json(proposal);
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : 'Failed to create proposal' });
+  }
+});
+
+app.get('/api/spreadsheets/:id/proposals', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  res.json(room.listProposals());
+});
+
+app.get('/api/spreadsheets/:id/proposals/:proposalId', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    res.json(room.getProposal(req.params.proposalId));
+  } catch (e) {
+    res.status(404).json({ error: e instanceof Error ? e.message : 'Proposal not found' });
+  }
+});
+
+app.post('/api/spreadsheets/:id/proposals/:proposalId/approve', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    const result = room.approveProposal(
+      req.params.proposalId,
+      String(req.body?.approverId ?? ''),
+      req.body?.audit
+    );
+    if (result.outcome !== 'conflict') {
+      persistRoom(req.params.id, room);
+    }
+    res.status(result.outcome === 'conflict' ? 409 : 200).json(result);
+  } catch (e) {
+    res.status(404).json({ error: e instanceof Error ? e.message : 'Proposal not found' });
+  }
+});
+
+app.post('/api/spreadsheets/:id/proposals/:proposalId/reject', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    const result = room.rejectProposal(
+      req.params.proposalId,
+      String(req.body?.approverId ?? ''),
+      req.body?.reason
+    );
+    persistRoom(req.params.id, room);
+    res.json(result);
+  } catch (e) {
+    res.status(404).json({ error: e instanceof Error ? e.message : 'Proposal not found' });
+  }
+});
+
+app.post('/api/spreadsheets/:id/proposals/:proposalId/withdraw', (req, res) => {
+  const room = getRoom(req.params.id);
+  if (!room) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    const result = room.withdrawProposal(req.params.proposalId, String(req.body?.actorId ?? ''));
+    persistRoom(req.params.id, room);
+    res.json(result);
+  } catch (e) {
+    res.status(404).json({ error: e instanceof Error ? e.message : 'Proposal not found' });
+  }
+});
 
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
