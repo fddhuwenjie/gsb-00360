@@ -4,6 +4,10 @@ import Database from 'better-sqlite3';
 import { v4 as uuidv4 } from 'uuid';
 import path from 'path';
 import fs from 'fs';
+import http from 'http';
+import { WebSocketServer, WebSocket } from 'ws';
+import { CollaborationServer, BatchOp } from './engine/collaboration';
+import { CellEdit, SheetMeta } from './engine/workbook';
 
 const app = express();
 const PORT = 8360;
@@ -380,10 +384,412 @@ app.get('/api/share/:token', (req, res) => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// Collaboration: per-spreadsheet incremental calculation session + WebSocket
+// ---------------------------------------------------------------------------
+
+interface EditPayloadCell {
+  sheetId: string;
+  address: string;
+  value: string;
+  formula: string | null;
+}
+
+/** Build the initial engine edits + sheet metadata from stored sheet data. */
+function toEngineInputs(sheets: Sheet[]): { sheetMeta: SheetMeta[]; edits: CellEdit[] } {
+  const sheetMeta: SheetMeta[] = sheets.map((s) => ({ id: s.id, name: s.name }));
+  const edits: CellEdit[] = [];
+  for (const sheet of sheets) {
+    for (const [address, cell] of Object.entries(sheet.cells)) {
+      edits.push({
+        sheetId: sheet.id,
+        address,
+        value: cell.value,
+        formula: cell.formula,
+      });
+    }
+  }
+  return { sheetMeta, edits };
+}
+
+const sessions = new Map<string, CollaborationServer>();
+const sessionClients = new Map<string, Set<WebSocket>>();
+
+function getSession(spreadsheetId: string): CollaborationServer | null {
+  let session = sessions.get(spreadsheetId);
+  if (session) return session;
+
+  const row = db
+    .prepare('SELECT id, name, data FROM spreadsheets WHERE id = ?')
+    .get(spreadsheetId) as Spreadsheet | undefined;
+  if (!row) return null;
+
+  const data = JSON.parse(row.data) as SpreadsheetData;
+  const { sheetMeta, edits } = toEngineInputs(data.sheets);
+  session = new CollaborationServer(sheetMeta, edits);
+  sessions.set(spreadsheetId, session);
+  return session;
+}
+
+/** Persist current cell values/formulas back into the stored sheet JSON. */
+function persistSession(spreadsheetId: string, session: CollaborationServer): void {
+  const row = db
+    .prepare('SELECT data FROM spreadsheets WHERE id = ?')
+    .get(spreadsheetId) as { data: string } | undefined;
+  if (!row) return;
+  const data = JSON.parse(row.data) as SpreadsheetData;
+  const snap = session.workbook.snapshot();
+
+  // Reset cells then re-apply snapshot inputs so deletions are reflected.
+  for (const sheet of data.sheets) sheet.cells = {};
+  const sheetById = new Map(data.sheets.map((s) => [s.id, s]));
+  for (const cell of snap.cells) {
+    const sheet = sheetById.get(cell.sheetId);
+    if (sheet) {
+      const computed = session.workbook.getComputed(cell.sheetId, cell.address);
+      sheet.cells[cell.address] = {
+        value: cell.formula ? (computed?.value ?? '') : cell.value,
+        formula: cell.formula,
+      };
+    }
+  }
+  db.prepare('UPDATE spreadsheets SET data = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(
+    JSON.stringify(data),
+    spreadsheetId
+  );
+}
+
+// REST: current collaboration snapshot (version + computed values).
+app.get('/api/spreadsheets/:id/snapshot', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  res.json(session.snapshot());
+});
+
+// REST fallback for applying a batch (WebSocket is the primary path).
+app.post('/api/spreadsheets/:id/batch', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  const { batchId, clientId, baseVersion, edits } = req.body as {
+    batchId?: string;
+    clientId?: string;
+    baseVersion?: number;
+    edits?: EditPayloadCell[];
+  };
+  if (!batchId || !clientId || !Array.isArray(edits)) {
+    res.status(400).json({ error: 'batchId, clientId and edits are required' });
+    return;
+  }
+  const op: BatchOp = {
+    batchId,
+    clientId,
+    baseVersion: baseVersion ?? session.version,
+    edits: edits.map((e) => ({
+      sheetId: e.sheetId,
+      address: e.address,
+      value: e.value,
+      formula: e.formula,
+    })),
+  };
+  const result = session.submit(op);
+  persistSession(req.params.id, session);
+  broadcast(req.params.id, { type: 'batch-result', result });
+  res.json(result);
+});
+
+// REST: paginated audit history (newest first).
+app.get('/api/spreadsheets/:id/audit', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  const offset = Math.max(0, parseInt(String(req.query.offset ?? '0'), 10) || 0);
+  const limit = Math.min(200, Math.max(1, parseInt(String(req.query.limit ?? '20'), 10) || 20));
+  res.json(session.listAudit(offset, limit));
+});
+
+// REST: export the full audit trail + initial snapshot.
+app.get('/api/spreadsheets/:id/audit/export', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  res.json(session.exportAudit());
+});
+
+// REST: a single version's audit entry.
+app.get('/api/spreadsheets/:id/audit/:version', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  const entry = session.getAudit(parseInt(req.params.version, 10));
+  if (!entry) {
+    res.status(404).json({ error: 'Audit version not found' });
+    return;
+  }
+  res.json(entry);
+});
+
+// REST: read-only historical calculation view as of a version (replay).
+app.get('/api/spreadsheets/:id/versions/:version/view', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  const version = parseInt(req.params.version, 10);
+  const before = session.version;
+  const view = session.viewAt(version);
+  // Defensive: confirm the live version was not advanced by the view.
+  if (session.version !== before) {
+    res.status(500).json({ error: 'historical view advanced live version' });
+    return;
+  }
+  res.json({ ...view, liveVersion: session.version });
+});
+
+// ---- Named scenario branches ----------------------------------------------
+
+// List branches.
+app.get('/api/spreadsheets/:id/branches', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  res.json({ mainVersion: session.version, branches: session.listBranches() });
+});
+
+// Create a branch from a committed version.
+app.post('/api/spreadsheets/:id/branches', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  const { name, baseVersion } = req.body as { name?: string; baseVersion?: number };
+  if (!name || typeof baseVersion !== 'number') {
+    res.status(400).json({ error: 'name and baseVersion are required' });
+    return;
+  }
+  if (session.hasBranch(name)) {
+    res.status(409).json({ error: 'branch already exists' });
+    return;
+  }
+  try {
+    res.json(session.createBranch(name, baseVersion));
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : 'bad request' });
+  }
+});
+
+// Apply an edit batch to a branch (branch-local, does not touch mainline).
+app.post('/api/spreadsheets/:id/branches/:name/edit', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session || !session.hasBranch(req.params.name)) {
+    res.status(404).json({ error: 'Branch not found' }); return;
+  }
+  const { batchId, edits } = req.body as { batchId?: string; edits?: EditPayloadCell[] };
+  if (!batchId || !Array.isArray(edits)) {
+    res.status(400).json({ error: 'batchId and edits are required' }); return;
+  }
+  const version = session.branchEdit(req.params.name, batchId, edits.map((e) => ({
+    sheetId: e.sheetId, address: e.address, value: e.value, formula: e.formula,
+  })));
+  res.json({ branch: req.params.name, branchVersion: version });
+});
+
+// Compare a branch against the current mainline.
+app.get('/api/spreadsheets/:id/branches/:name/compare', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session || !session.hasBranch(req.params.name)) {
+    res.status(404).json({ error: 'Branch not found' }); return;
+  }
+  res.json(session.compareBranch(req.params.name));
+});
+
+// Merge a branch back into the mainline as one atomic batch.
+app.post('/api/spreadsheets/:id/branches/:name/merge', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session || !session.hasBranch(req.params.name)) {
+    res.status(404).json({ error: 'Branch not found' }); return;
+  }
+  const { clientId, resolutions } = req.body as {
+    clientId?: string;
+    resolutions?: Record<string, 'branch' | 'main'>;
+  };
+  const result = session.mergeBranch(req.params.name, clientId ?? 'merge', resolutions ?? {});
+  if (!result.ok) {
+    // Locatable conflicts; nothing applied.
+    res.status(409).json(result);
+    return;
+  }
+  persistSession(req.params.id, session);
+  if (result.version !== undefined) {
+    const entry = session.getAudit(result.version);
+    if (entry) broadcast(req.params.id, { type: 'batch-result', result: { ...entry, values: session.snapshot().values } });
+  }
+  res.json(result);
+});
+
+// ---- Critical-formula approvals -------------------------------------------
+
+// Mark a protected calculation region (whole sheet or a range).
+app.post('/api/spreadsheets/:id/protected-regions', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  const { sheetId, range } = req.body as { sheetId?: string; range?: { start: string; end: string } };
+  if (!sheetId) { res.status(400).json({ error: 'sheetId is required' }); return; }
+  session.markProtected({ sheetId, range });
+  res.json({ regions: session.listProtectedRegions() });
+});
+
+app.get('/api/spreadsheets/:id/protected-regions', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  res.json({ regions: session.listProtectedRegions() });
+});
+
+// List proposals.
+app.get('/api/spreadsheets/:id/proposals', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  res.json({ proposals: session.listProposals() });
+});
+
+// Create a change proposal from a branch that carries the protected edits.
+app.post('/api/spreadsheets/:id/proposals', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  const { proposalId, branch, proposer, requiredApprovals } = req.body as {
+    proposalId?: string; branch?: string; proposer?: string; requiredApprovals?: number;
+  };
+  if (!proposalId || !branch || !session.hasBranch(branch)) {
+    res.status(400).json({ error: 'proposalId and an existing branch are required' }); return;
+  }
+  try {
+    res.json(session.propose({ id: proposalId, branch, proposer: proposer ?? 'anon', requiredApprovals }));
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : 'bad request' });
+  }
+});
+
+app.get('/api/spreadsheets/:id/proposals/:pid', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  const p = session.getProposal(req.params.pid);
+  if (!p) { res.status(404).json({ error: 'Proposal not found' }); return; }
+  res.json(p);
+});
+
+// Approve / reject / withdraw / expire a proposal.
+app.post('/api/spreadsheets/:id/proposals/:pid/approve', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  const { approver, revision } = req.body as { approver?: string; revision?: string };
+  if (!approver) { res.status(400).json({ error: 'approver is required' }); return; }
+  const outcome = session.approveProposal(req.params.pid, approver, revision);
+  if (outcome.status === 'merged' && outcome.mergedVersion !== undefined && !outcome.noop) {
+    persistSession(req.params.id, session);
+    const entry = session.getAudit(outcome.mergedVersion);
+    if (entry) broadcast(req.params.id, { type: 'batch-result', result: { ...entry, values: session.snapshot().values } });
+  }
+  res.json(outcome);
+});
+
+app.post('/api/spreadsheets/:id/proposals/:pid/reject', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  const { approver, reason } = req.body as { approver?: string; reason?: string };
+  res.json(session.rejectProposal(req.params.pid, approver ?? 'anon', reason));
+});
+
+app.post('/api/spreadsheets/:id/proposals/:pid/withdraw', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  const { by } = req.body as { by?: string };
+  res.json(session.withdrawProposal(req.params.pid, by ?? 'anon'));
+});
+
+app.post('/api/spreadsheets/:id/proposals/:pid/expire', (req, res) => {
+  const session = getSession(req.params.id);
+  if (!session) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  res.json(session.expireProposal(req.params.pid));
+});
+
 initDatabase();
 seedSampleData();
 
-app.listen(PORT, () => {
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, path: '/ws' });
+
+function broadcast(spreadsheetId: string, message: unknown): void {
+  const clients = sessionClients.get(spreadsheetId);
+  if (!clients) return;
+  const payload = JSON.stringify(message);
+  for (const client of clients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(payload);
+    }
+  }
+}
+
+wss.on('connection', (ws: WebSocket, req) => {
+  const url = new URL(req.url ?? '', 'http://localhost');
+  const spreadsheetId = url.searchParams.get('spreadsheet');
+  if (!spreadsheetId) {
+    ws.close(1008, 'spreadsheet query param required');
+    return;
+  }
+  const session = getSession(spreadsheetId);
+  if (!session) {
+    ws.close(1008, 'spreadsheet not found');
+    return;
+  }
+
+  let clients = sessionClients.get(spreadsheetId);
+  if (!clients) {
+    clients = new Set();
+    sessionClients.set(spreadsheetId, clients);
+  }
+  clients.add(ws);
+
+  // Send an initial snapshot so the client can rebuild its dependency view.
+  ws.send(JSON.stringify({ type: 'snapshot', snapshot: session.snapshot() }));
+
+  ws.on('message', (raw) => {
+    let msg: { type?: string; op?: BatchOp; sinceVersion?: number };
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+
+    if (msg.type === 'batch' && msg.op) {
+      const result = session.submit(msg.op);
+      persistSession(spreadsheetId, session);
+      // Broadcast to everyone (including sender for ack + dedupe).
+      broadcast(spreadsheetId, { type: 'batch-result', result });
+    } else if (msg.type === 'resync') {
+      // Reconnect: send snapshot; client replays unacknowledged local ops.
+      ws.send(JSON.stringify({ type: 'snapshot', snapshot: session.snapshot() }));
+    } else if (msg.type === 'catch-up') {
+      const results = session.resultsSince(msg.sinceVersion ?? 0);
+      ws.send(JSON.stringify({ type: 'catch-up', results }));
+    }
+  });
+
+  ws.on('close', () => {
+    clients?.delete(ws);
+  });
+});
+
+server.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
+  console.log(`WebSocket collaboration on ws://localhost:${PORT}/ws`);
   console.log(`Database: ${dbPath}`);
 });
