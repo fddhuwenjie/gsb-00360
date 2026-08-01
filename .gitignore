@@ -1,0 +1,11 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.vite/
+*.log
+*.db
+*.sqlite*
+.env
+.DS_Store
+.trae/
+
