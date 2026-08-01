@@ -23,6 +23,8 @@ const SpreadsheetGrid: React.FC = () => {
     getCellDisplayValue,
     errors,
     isReadOnly,
+    commitCellEdit,
+    commitBatchCells,
   } = useSpreadsheet();
 
   const activeSheet = sheets.find((s) => s.id === activeSheetId);
@@ -178,17 +180,9 @@ const SpreadsheetGrid: React.FC = () => {
     const value = editValue.trim();
     const formula = value.startsWith('=') ? value : null;
     const cellValue = formula ? '' : value;
-    dispatch({
-      type: 'UPDATE_CELL',
-      payload: {
-        sheetId: activeSheetId,
-        cellRef: editingCell,
-        value: cellValue,
-        formula,
-      },
-    });
+    commitCellEdit(activeSheetId, editingCell, cellValue, formula);
     dispatch({ type: 'SET_EDITING_CELL', payload: null });
-  }, [editingCell, editValue, activeSheet, activeSheetId, dispatch]);
+  }, [editingCell, editValue, activeSheet, activeSheetId, dispatch, commitCellEdit]);
 
   const cancelEdit = useCallback(() => {
     dispatch({ type: 'SET_EDITING_CELL', payload: null });
@@ -264,10 +258,7 @@ const SpreadsheetGrid: React.FC = () => {
         for (const ref of cellRefs) {
           updates[ref] = { value: '', formula: null };
         }
-        dispatch({
-          type: 'BATCH_UPDATE_CELLS',
-          payload: { sheetId: activeSheetId, updates },
-        });
+        commitBatchCells(activeSheetId, updates);
         return;
       } else if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
@@ -286,7 +277,7 @@ const SpreadsheetGrid: React.FC = () => {
 
     window.addEventListener('keydown', handleGridKeyDown);
     return () => window.removeEventListener('keydown', handleGridKeyDown);
-  }, [editingCell, selection, isReadOnly, activeSheetId, dispatch]);
+  }, [editingCell, selection, isReadOnly, activeSheetId, dispatch, commitBatchCells]);
 
   const handleResizeMouseDown = (col: number, e: React.MouseEvent) => {
     if (isReadOnly) return;

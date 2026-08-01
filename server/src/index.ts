@@ -4,17 +4,36 @@ import Database from 'better-sqlite3';
 import { v4 as uuidv4 } from 'uuid';
 import path from 'path';
 import fs from 'fs';
+import http from 'http';
+import { WebSocketServer } from 'ws';
+import { SessionManager, WorkbookSession } from './collaboration';
+import type { ClientMessage } from '../../shared/src/protocol';
 
 const app = express();
-const PORT = 8360;
+const DEFAULT_PORT = 8360;
 
-const dbPath = path.join(__dirname, '..', 'data', 'spreadsheet.db');
-const dbDir = path.dirname(dbPath);
-if (!fs.existsSync(dbDir)) {
-  fs.mkdirSync(dbDir, { recursive: true });
-}
+const isDist = __dirname.includes(`${path.sep}dist${path.sep}`);
+const dataRel = isDist
+  ? path.join('..', '..', '..', 'data')
+  : path.join('..', 'data');
+const defaultDbPath = path.join(__dirname, dataRel, 'spreadsheet.db');
 
-const db = new Database(dbPath);
+let db: Database.Database;
+let sessionManager: SessionManager;
+
+export function bootstrap(options: { port?: number; dbPath?: string } = {}) {
+  const PORT = options.port ?? Number(process.env.PORT) ?? DEFAULT_PORT;
+  const dbPath = options.dbPath ?? process.env.DB_PATH ?? defaultDbPath;
+  const dbDir = path.dirname(dbPath);
+  if (!fs.existsSync(dbDir)) {
+    fs.mkdirSync(dbDir, { recursive: true });
+  }
+
+  db = new Database(dbPath);
+  sessionManager = new SessionManager(db);
+
+  initDatabase();
+  seedSampleData();
 
 interface Cell {
   value: string;
@@ -380,10 +399,482 @@ app.get('/api/share/:token', (req, res) => {
   });
 });
 
-initDatabase();
-seedSampleData();
-
-app.listen(PORT, () => {
-  console.log(`Server is running on port ${PORT}`);
-  console.log(`Database: ${dbPath}`);
+app.get('/api/spreadsheets/:id/audit', (req, res) => {
+  const { id } = req.params;
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  const offset = parseInt(req.query.offset as string, 10) || 0;
+  const limit = parseInt(req.query.limit as string, 10) || 50;
+  const desc = req.query.desc === '1' || req.query.desc === 'true';
+  try {
+    const session = sessionManager.getSession(id);
+    const page = session.queryAuditList({ offset, limit, desc });
+    res.json(page);
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
 });
+
+app.get('/api/spreadsheets/:id/audit/export', (req, res) => {
+  const { id } = req.params;
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    const session = sessionManager.getSession(id);
+    const data = session.exportAudit();
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Content-Disposition', `attachment; filename="audit-${id}.json"`);
+    res.send(JSON.stringify(data, null, 2));
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
+});
+
+app.get('/api/spreadsheets/:id/audit/:version', (req, res) => {
+  const { id } = req.params;
+  const version = parseInt(req.params.version, 10);
+  if (isNaN(version) || version < 0) {
+    res.status(400).json({ error: 'Invalid version' });
+    return;
+  }
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    const session = sessionManager.getSession(id);
+    if (version === 0) {
+      const baseline = session.engine.auditHistory.getBaseline();
+      if (!baseline) {
+        res.status(404).json({ error: 'No baseline' });
+        return;
+      }
+      res.json({ version: 0, entry: null, baseline });
+      return;
+    }
+    const entry = session.queryAuditVersion(version);
+    if (!entry) {
+      res.status(404).json({ error: `Version ${version} not found` });
+      return;
+    }
+    res.json({ version, entry });
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
+});
+
+app.get('/api/spreadsheets/:id/materialize/:version', (req, res) => {
+  const { id } = req.params;
+  const version = parseInt(req.params.version, 10);
+  if (isNaN(version) || version < 0) {
+    res.status(400).json({ error: 'Invalid version' });
+    return;
+  }
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    const session = sessionManager.getSession(id);
+    const materialized = session.materializeVersion(version);
+    res.json(materialized);
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
+});
+
+app.post('/api/spreadsheets/:id/branches', (req, res) => {
+  const { id } = req.params;
+  const { name, baseVersion } = req.body;
+  if (!name || typeof name !== 'string') {
+    res.status(400).json({ error: 'Branch name required' });
+    return;
+  }
+  const version = typeof baseVersion === 'number' ? baseVersion : 0;
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    const session = sessionManager.getSession(id);
+    const branch = session.createBranch(name, version);
+    res.json({
+      id: branch.id,
+      name: branch.name,
+      baseVersion: branch.baseVersion,
+      version: branch.version,
+      createdAt: branch.createdAt,
+      contentHash: branch.contentHash(),
+    });
+  } catch (e) {
+    res.status(400).json({ error: String(e) });
+  }
+});
+
+app.get('/api/spreadsheets/:id/branches', (req, res) => {
+  const { id } = req.params;
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    const session = sessionManager.getSession(id);
+    res.json({ branches: session.listBranches(), mainHash: session.mainContentHash() });
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
+});
+
+app.get('/api/spreadsheets/:id/branches/:branchId', (req, res) => {
+  const { id, branchId } = req.params;
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    const session = sessionManager.getSession(id);
+    const detail = session.getBranchDetail(branchId);
+    if (!detail) {
+      res.status(404).json({ error: 'Branch not found' });
+      return;
+    }
+    res.json(detail);
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
+});
+
+app.post('/api/spreadsheets/:id/branches/:branchId/batch', (req, res) => {
+  const { id, branchId } = req.params;
+  const { changes, batchId } = req.body;
+  if (!Array.isArray(changes)) {
+    res.status(400).json({ error: 'changes array required' });
+    return;
+  }
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    const session = sessionManager.getSession(id);
+    const result = session.applyBranchBatch(branchId, changes, {
+      batchId: batchId ?? null,
+    });
+    if (!result) {
+      res.status(404).json({ error: 'Branch not found' });
+      return;
+    }
+    res.json(result);
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
+});
+
+app.get('/api/spreadsheets/:id/branches/:branchId/compare', (req, res) => {
+  const { id, branchId } = req.params;
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    const session = sessionManager.getSession(id);
+    const diff = session.compareBranch(branchId);
+    if (!diff) {
+      res.status(404).json({ error: 'Branch not found' });
+      return;
+    }
+    res.json(diff);
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
+});
+
+app.post('/api/spreadsheets/:id/branches/:branchId/merge', (req, res) => {
+  const { id, branchId } = req.params;
+  const { batchId, force } = req.body ?? {};
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    const session = sessionManager.getSession(id);
+    const result = session.mergeBranch(branchId, {
+      batchId: batchId ?? null,
+      force: force === true,
+    });
+    if (!result) {
+      res.status(404).json({ error: 'Branch not found' });
+      return;
+    }
+    res.json(result);
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
+});
+
+app.post('/api/spreadsheets/:id/branches/:branchId/resolve', (req, res) => {
+  const { id, branchId } = req.params;
+  const { resolutions, batchId } = req.body;
+  if (!resolutions || typeof resolutions !== 'object') {
+    res.status(400).json({ error: 'resolutions object required' });
+    return;
+  }
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    const session = sessionManager.getSession(id);
+    const result = session.resolveConflictsAndMerge(branchId, resolutions, {
+      batchId: batchId ?? null,
+    });
+    if (!result) {
+      res.status(404).json({ error: 'Branch not found' });
+      return;
+    }
+    res.json(result);
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
+});
+
+app.delete('/api/spreadsheets/:id/branches/:branchId', (req, res) => {
+  const { id, branchId } = req.params;
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Spreadsheet not found' });
+    return;
+  }
+  try {
+    const session = sessionManager.getSession(id);
+    const deleted = session.deleteBranch(branchId);
+    if (!deleted) {
+      res.status(404).json({ error: 'Branch not found' });
+      return;
+    }
+    res.json({ deleted: true });
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
+});
+
+app.get('/api/spreadsheets/:id/protected-ranges', (req, res) => {
+  const { id } = req.params;
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  try {
+    const session = sessionManager.getSession(id);
+    res.json({ ranges: session.getProtectedRanges() });
+  } catch (e) { res.status(500).json({ error: String(e) }); }
+});
+
+app.post('/api/spreadsheets/:id/protected-ranges', (req, res) => {
+  const { id } = req.params;
+  const { sheetId, startRow, startCol, endRow, endCol, description } = req.body;
+  if (!sheetId || typeof sheetId !== 'string') {
+    res.status(400).json({ error: 'sheetId required' });
+    return;
+  }
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  try {
+    const session = sessionManager.getSession(id);
+    const range = session.addProtectedRange({
+      sheetId, startRow, startCol, endRow, endCol, description,
+    });
+    res.json(range);
+  } catch (e) { res.status(400).json({ error: String(e) }); }
+});
+
+app.delete('/api/spreadsheets/:id/protected-ranges/:rangeId', (req, res) => {
+  const { id, rangeId } = req.params;
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  try {
+    const session = sessionManager.getSession(id);
+    const removed = session.removeProtectedRange(rangeId);
+    if (!removed) { res.status(404).json({ error: 'Range not found' }); return; }
+    res.json({ removed: true });
+  } catch (e) { res.status(500).json({ error: String(e) }); }
+});
+
+app.post('/api/spreadsheets/:id/proposals', (req, res) => {
+  const { id } = req.params;
+  const { branchId, proposer, title, description, requiredApprovals, changes } = req.body;
+  if (!branchId || !title || !Array.isArray(changes)) {
+    res.status(400).json({ error: 'branchId, title, and changes array required' });
+    return;
+  }
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  try {
+    const session = sessionManager.getSession(id);
+    const proposal = session.createProposal({
+      branchId,
+      proposer: proposer ?? 'anonymous',
+      title,
+      description,
+      requiredApprovals,
+      changes,
+    });
+    res.json(proposal);
+  } catch (e) { res.status(400).json({ error: String(e) }); }
+});
+
+app.get('/api/spreadsheets/:id/proposals', (req, res) => {
+  const { id } = req.params;
+  const status = req.query.status as string | undefined;
+  const branchId = req.query.branchId as string | undefined;
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  try {
+    const session = sessionManager.getSession(id);
+    const proposals = session.listProposals({
+      status: status as any,
+      branchId,
+    });
+    res.json({ proposals });
+  } catch (e) { res.status(500).json({ error: String(e) }); }
+});
+
+app.get('/api/spreadsheets/:id/proposals/:proposalId', (req, res) => {
+  const { id, proposalId } = req.params;
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  try {
+    const session = sessionManager.getSession(id);
+    const proposal = session.getProposal(proposalId);
+    if (!proposal) { res.status(404).json({ error: 'Proposal not found' }); return; }
+    res.json(proposal);
+  } catch (e) { res.status(500).json({ error: String(e) }); }
+});
+
+app.post('/api/spreadsheets/:id/proposals/:proposalId/approve', (req, res) => {
+  const { id, proposalId } = req.params;
+  const { approver, batchId, force } = req.body ?? {};
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  try {
+    const session = sessionManager.getSession(id);
+    const result = session.approveProposal(proposalId, approver ?? 'anonymous', {
+      batchId: batchId ?? null,
+      force: force === true,
+    });
+    res.json(result);
+  } catch (e) { res.status(400).json({ error: String(e) }); }
+});
+
+app.post('/api/spreadsheets/:id/proposals/:proposalId/reject', (req, res) => {
+  const { id, proposalId } = req.params;
+  const { rejecter, reason } = req.body ?? {};
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  try {
+    const session = sessionManager.getSession(id);
+    const proposal = session.rejectProposal(proposalId, rejecter ?? 'anonymous', reason);
+    res.json(proposal);
+  } catch (e) { res.status(400).json({ error: String(e) }); }
+});
+
+app.post('/api/spreadsheets/:id/proposals/:proposalId/withdraw', (req, res) => {
+  const { id, proposalId } = req.params;
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  try {
+    const session = sessionManager.getSession(id);
+    const proposal = session.withdrawProposal(proposalId);
+    res.json(proposal);
+  } catch (e) { res.status(400).json({ error: String(e) }); }
+});
+
+app.post('/api/spreadsheets/:id/proposals/:proposalId/expire', (req, res) => {
+  const { id, proposalId } = req.params;
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  try {
+    const session = sessionManager.getSession(id);
+    const proposal = session.expireProposal(proposalId);
+    res.json(proposal);
+  } catch (e) { res.status(400).json({ error: String(e) }); }
+});
+
+app.post('/api/spreadsheets/:id/proposals/:proposalId/rebase', (req, res) => {
+  const { id, proposalId } = req.params;
+  const { newBranchId } = req.body;
+  if (!newBranchId) { res.status(400).json({ error: 'newBranchId required' }); return; }
+  const existing = db.prepare('SELECT id FROM spreadsheets WHERE id = ?').get(id);
+  if (!existing) { res.status(404).json({ error: 'Spreadsheet not found' }); return; }
+  try {
+    const session = sessionManager.getSession(id);
+    const proposal = session.rebaseProposal(proposalId, newBranchId);
+    res.json(proposal);
+  } catch (e) { res.status(400).json({ error: String(e) }); }
+});
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws' });
+
+  wss.on('connection', (ws, req) => {
+    const url = new URL(req.url || '', `http://${req.headers.host || 'localhost'}`);
+    const spreadsheetId = url.searchParams.get('spreadsheetId');
+    if (!spreadsheetId) {
+      ws.close(4000, 'spreadsheetId required');
+      return;
+    }
+
+    let session: WorkbookSession;
+    try {
+      session = sessionManager.getSession(spreadsheetId);
+    } catch (e) {
+      ws.close(4004, 'spreadsheet not found');
+      return;
+    }
+
+    ws.on('message', (data) => {
+      try {
+        const msg = JSON.parse(data.toString()) as ClientMessage;
+        if (msg.spreadsheetId !== spreadsheetId) return;
+        session.handleMessage(ws, msg);
+      } catch (e) {
+        console.error('Failed to handle message:', e);
+      }
+    });
+
+    ws.on('close', () => {
+      session.removeSubscriber(ws);
+    });
+  });
+
+  const cleanupInterval = setInterval(() => sessionManager.cleanup(), 60000);
+
+  server.listen(PORT, () => {
+    console.log(`Server is running on port ${PORT}`);
+    console.log(`Database: ${dbPath}`);
+    console.log(`WebSocket: ws://localhost:${PORT}/ws?spreadsheetId=<id>`);
+  });
+
+  return { app, server, wss, db, sessionManager, cleanupInterval };
+}
+
+export { app };
+
+if (require.main === module) {
+  bootstrap();
+}
+
+
