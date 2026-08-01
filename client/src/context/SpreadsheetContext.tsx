@@ -17,7 +17,7 @@ import {
   ROW_COUNT,
   COL_COUNT,
 } from '../types';
-import { FormulaEngine } from '../utils/formulaEngine';
+import { CalcEngine } from '../engine/engine';
 import {
   positionToCellRef,
   cellRefToPosition,
@@ -25,6 +25,27 @@ import {
   adjustFormulaRef,
   validateCellValue,
 } from '../utils/cellUtils';
+
+// 增量计算引擎单例：独立于 React 状态，按依赖图拓扑序只重算受影响下游
+const calcEngine = new CalcEngine();
+
+function toSheetInputs(sheets: Sheet[]) {
+  return sheets.map((s) => ({ id: s.id, name: s.name, cells: s.cells }));
+}
+
+/** 全量重建（初始加载/撤销/行列结构变更），返回最新值与错误快照 */
+function fullRecalc(sheets: Sheet[]): { values: Record<string, string>; errors: Record<string, string> } {
+  calcEngine.loadSheets(toSheetInputs(sheets));
+  return { values: calcEngine.snapshotValues(), errors: calcEngine.snapshotErrors() };
+}
+
+/** 增量重算（单元格编辑/批量粘贴），只重算受影响的传递下游 */
+function incrementalRecalc(
+  edits: { sheetId: string; addr: string; value: string; formula: string | null }[]
+): { values: Record<string, string>; errors: Record<string, string> } {
+  calcEngine.applyEdits(edits);
+  return { values: calcEngine.snapshotValues(), errors: calcEngine.snapshotErrors() };
+}
 
 interface SpreadsheetState {
   spreadsheetId: string | null;
@@ -89,28 +110,9 @@ type SpreadsheetAction =
 
 const MAX_HISTORY = 50;
 
-function recalculateAll(sheets: Sheet[], activeSheetId: string): { values: Record<string, string>; errors: Record<string, string> } {
-  const values: Record<string, string> = {};
-  const errors: Record<string, string> = {};
-  const engine = new FormulaEngine({ sheets, currentSheetId: activeSheetId });
-
-  for (const sheet of sheets) {
-    for (const [cellRef, cell] of Object.entries(sheet.cells)) {
-      if (cell.formula) {
-        const result = engine.evaluate(cell.formula, `${sheet.id}!${cellRef}`);
-        const fullRef = `${sheet.id}!${cellRef}`;
-        values[fullRef] = result.value;
-        if (result.error) {
-          errors[fullRef] = result.error;
-        }
-      } else {
-        const fullRef = `${sheet.id}!${cellRef}`;
-        values[fullRef] = cell.value;
-      }
-    }
-  }
-
-  return { values, errors };
+function recalculateAll(sheets: Sheet[], _activeSheetId: string): { values: Record<string, string>; errors: Record<string, string> } {
+  void _activeSheetId;
+  return fullRecalc(sheets);
 }
 
 function initialState(): SpreadsheetState {
@@ -203,8 +205,8 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
     }
 
     case 'SET_ACTIVE_SHEET': {
-      const recalc = recalculateAll(state.sheets, action.payload);
-      return { ...state, activeSheetId: action.payload, calculatedValues: recalc.values, errors: recalc.errors };
+      // 值按 sheetId!addr 存储，切换工作表无需重算
+      return { ...state, activeSheetId: action.payload };
     }
 
     case 'SET_SELECTION': {
@@ -232,7 +234,8 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
             : sheet
         ),
       };
-      const recalc = recalculateAll(newState.sheets, newState.activeSheetId);
+      // 增量：只按拓扑序重算该单元格的传递下游
+      const recalc = incrementalRecalc([{ sheetId, addr: cellRef, value, formula }]);
       newState = { ...newState, calculatedValues: recalc.values, errors: recalc.errors };
       return saveToHistory(newState);
     }
@@ -254,7 +257,15 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
             : sheet
         ),
       };
-      const recalc = recalculateAll(newState.sheets, newState.activeSheetId);
+      // 增量：整批作为一个原子批次重算
+      const recalc = incrementalRecalc(
+        Object.entries(updates).map(([addr, cell]) => ({
+          sheetId,
+          addr,
+          value: cell.value,
+          formula: cell.formula,
+        }))
+      );
       newState = { ...newState, calculatedValues: recalc.values, errors: recalc.errors };
       return saveToHistory(newState);
     }
@@ -659,7 +670,15 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
             : sheet
         ),
       };
-      const recalc = recalculateAll(newState.sheets, newState.activeSheetId);
+      // 批量粘贴：增量维护依赖的新增/删除，只重算受影响下游
+      const recalc = incrementalRecalc(
+        Object.entries(updates).map(([addr, cell]) => ({
+          sheetId,
+          addr,
+          value: cell.value,
+          formula: cell.formula,
+        }))
+      );
       newState = { ...newState, calculatedValues: recalc.values, errors: recalc.errors };
       return saveToHistory(newState);
     }
@@ -855,12 +874,12 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
 
     case 'RENAME_SHEET': {
       if (state.isReadOnly) return state;
-      return {
-        ...state,
-        sheets: state.sheets.map((sheet) =>
-          sheet.id === action.payload.id ? { ...sheet, name: action.payload.name } : sheet
-        ),
-      };
+      const sheets = state.sheets.map((sheet) =>
+        sheet.id === action.payload.id ? { ...sheet, name: action.payload.name } : sheet
+      );
+      // 工作表名可能作为公式引用 token，需要重建名称解析
+      const recalc = fullRecalc(sheets);
+      return { ...state, sheets, calculatedValues: recalc.values, errors: recalc.errors };
     }
 
     case 'REORDER_SHEETS': {
