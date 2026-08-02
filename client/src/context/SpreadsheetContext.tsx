@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useReducer, useCallback, useEffect, useRef } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import axios from 'axios';
+import { CalculationEngine } from '@gsb/shared';
 import type {
   Sheet,
   Selection,
@@ -17,7 +18,6 @@ import {
   ROW_COUNT,
   COL_COUNT,
 } from '../types';
-import { FormulaEngine } from '../utils/formulaEngine';
 import {
   positionToCellRef,
   cellRefToPosition,
@@ -89,28 +89,37 @@ type SpreadsheetAction =
 
 const MAX_HISTORY = 50;
 
-function recalculateAll(sheets: Sheet[], activeSheetId: string): { values: Record<string, string>; errors: Record<string, string> } {
-  const values: Record<string, string> = {};
-  const errors: Record<string, string> = {};
-  const engine = new FormulaEngine({ sheets, currentSheetId: activeSheetId });
+let sharedEngine: CalculationEngine | null = null;
 
-  for (const sheet of sheets) {
-    for (const [cellRef, cell] of Object.entries(sheet.cells)) {
-      if (cell.formula) {
-        const result = engine.evaluate(cell.formula, `${sheet.id}!${cellRef}`);
-        const fullRef = `${sheet.id}!${cellRef}`;
-        values[fullRef] = result.value;
-        if (result.error) {
-          errors[fullRef] = result.error;
-        }
-      } else {
-        const fullRef = `${sheet.id}!${cellRef}`;
-        values[fullRef] = cell.value;
-      }
+function getEngine(): CalculationEngine {
+  if (!sharedEngine) {
+    sharedEngine = new CalculationEngine();
+  }
+  return sharedEngine;
+}
+
+function recalculateAll(sheets: Sheet[], _activeSheetId: string): { values: Record<string, string>; errors: Record<string, string> } {
+  const engine = getEngine();
+  engine.loadSheets(sheets);
+  const result = engine.recalculateAll();
+  return { values: result.values, errors: result.errors };
+}
+
+function recalculateIncremental(
+  sheets: Sheet[],
+  changedKeys: string[]
+): { values: Record<string, string>; errors: Record<string, string>; recalculatedKeys: string[]; version: number } {
+  const engine = getEngine();
+  engine.loadSheets(sheets);
+  const allAffected = [...changedKeys];
+  for (const key of changedKeys) {
+    const dependents = engine.graph.getDependents(key);
+    for (const d of dependents) {
+      if (!allAffected.includes(d)) allAffected.push(d);
     }
   }
-
-  return { values, errors };
+  const result = engine.recalculate(allAffected);
+  return { values: result.values, errors: result.errors, recalculatedKeys: result.recalculatedKeys, version: result.calculationVersion };
 }
 
 function initialState(): SpreadsheetState {
@@ -218,6 +227,7 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
     case 'UPDATE_CELL': {
       if (state.isReadOnly) return state;
       const { sheetId, cellRef, value, formula } = action.payload;
+      const key = `${sheetId}!${cellRef}`;
       let newState = {
         ...state,
         sheets: state.sheets.map((sheet) =>
@@ -232,7 +242,7 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
             : sheet
         ),
       };
-      const recalc = recalculateAll(newState.sheets, newState.activeSheetId);
+      const recalc = recalculateIncremental(newState.sheets, [key]);
       newState = { ...newState, calculatedValues: recalc.values, errors: recalc.errors };
       return saveToHistory(newState);
     }
@@ -240,6 +250,7 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
     case 'BATCH_UPDATE_CELLS': {
       if (state.isReadOnly) return state;
       const { sheetId, updates } = action.payload;
+      const changedKeys: string[] = [];
       let newState = {
         ...state,
         sheets: state.sheets.map((sheet) =>
@@ -254,7 +265,10 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
             : sheet
         ),
       };
-      const recalc = recalculateAll(newState.sheets, newState.activeSheetId);
+      for (const cellRef of Object.keys(updates)) {
+        changedKeys.push(`${sheetId}!${cellRef}`);
+      }
+      const recalc = recalculateIncremental(newState.sheets, changedKeys);
       newState = { ...newState, calculatedValues: recalc.values, errors: recalc.errors };
       return saveToHistory(newState);
     }
@@ -648,6 +662,7 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
           }
         }
       }
+      const pasteChangedKeys = Object.keys(updates).map((ref) => `${sheetId}!${ref}`);
       let newState = {
         ...state,
         sheets: state.sheets.map((sheet) =>
@@ -659,7 +674,7 @@ function reducer(state: SpreadsheetState, action: SpreadsheetAction): Spreadshee
             : sheet
         ),
       };
-      const recalc = recalculateAll(newState.sheets, newState.activeSheetId);
+      const recalc = recalculateIncremental(newState.sheets, pasteChangedKeys);
       newState = { ...newState, calculatedValues: recalc.values, errors: recalc.errors };
       return saveToHistory(newState);
     }
